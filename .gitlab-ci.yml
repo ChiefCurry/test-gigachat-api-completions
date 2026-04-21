@@ -1,0 +1,162 @@
+stages:
+  - build
+  - test
+  - report
+
+# ──────────────────────────────────────────────────────────────
+# Переменные окружения.
+# GIGACHAT_AUTH_KEY и остальные секреты задаются в:
+# GitLab → Settings → CI/CD → Variables
+# ──────────────────────────────────────────────────────────────
+variables:
+  PIP_CACHE_DIR: "$CI_PROJECT_DIR/.cache/pip"
+  PYTHON_IMAGE: "python:3.11-slim"
+  ALLURE_VERSION: "2.27.0"
+
+# ──────────────────────────────────────────────────────────────
+# STAGE: build
+# Устанавливает зависимости и сохраняет окружение как артефакт
+# ──────────────────────────────────────────────────────────────
+
+build:
+  stage: build
+  image: $PYTHON_IMAGE
+  cache:
+    key: "pip-$CI_COMMIT_REF_SLUG"
+    paths:
+      - .cache/pip
+      - .venv/
+  script:
+    - python -m venv .venv
+    - source .venv/bin/activate
+    - pip install --upgrade pip --quiet
+    - pip install -r requirements.txt --quiet
+  artifacts:
+    paths:
+      - .venv/
+    expire_in: 1 hour
+
+# ──────────────────────────────────────────────────────────────
+# STAGE: test
+#
+# test:smoke      — быстрые smoke-тесты, запускаются первыми
+# test:regression — полный прогон, запускается только если smoke прошёл
+#
+# Каждый джоб сохраняет Allure-результаты в свою папку,
+# чтобы артефакты не перезаписывали друг друга.
+# ──────────────────────────────────────────────────────────────
+
+.test_base: &test_base
+  image: $PYTHON_IMAGE
+  cache:
+    key: "pip-$CI_COMMIT_REF_SLUG"
+    paths:
+      - .cache/pip
+      - .venv/
+    policy: pull
+  before_script:
+    - source .venv/bin/activate
+  variables:
+    GIGACHAT_AUTH_KEY: $GIGACHAT_AUTH_KEY
+    GIGACHAT_SCOPE: $GIGACHAT_SCOPE
+    GIGACHAT_BASE_URL: $GIGACHAT_BASE_URL
+    GIGACHAT_AUTH_URL: $GIGACHAT_AUTH_URL
+    GIGACHAT_MODEL: $GIGACHAT_MODEL
+
+test:smoke:
+  <<: *test_base
+  stage: test
+  needs:
+    - job: build
+      artifacts: true
+  script:
+    # -o "addopts=" сбрасывает addopts из pytest.ini, чтобы
+    # не конфликтовал с --alluredir, заданным здесь явно
+    - pytest -m smoke -v -o "addopts=" --alluredir=allure-results/smoke
+  after_script:
+    - echo "Smoke завершён. Статус - $CI_JOB_STATUS"
+  artifacts:
+    when: always
+    paths:
+      - allure-results/smoke/
+    expire_in: 1 week
+
+test:regression:
+  <<: *test_base
+  stage: test
+  needs:
+    - job: build
+      artifacts: true
+    - job: test:smoke
+  script:
+    - pytest -v -o "addopts=" --alluredir=allure-results/regression
+  after_script:
+    - echo "Regression завершён. Статус - $CI_JOB_STATUS"
+  artifacts:
+    when: always
+    paths:
+      - allure-results/regression/
+    expire_in: 1 week
+
+# ──────────────────────────────────────────────────────────────
+# STAGE: report
+#
+# 1. Объединяет результаты smoke + regression
+# 2. Подгружает историю прошлых прогонов из GitLab Pages
+# 3. Генерирует Allure-отчёт и публикует через GitLab Pages
+#
+# Отчёт будет доступен по адресу:
+# https://<group>.gitlab.io/<project>/
+#
+# Примечание: джоб обязательно должен называться "pages" —
+# именно это имя GitLab использует для публикации через Pages.
+# ──────────────────────────────────────────────────────────────
+
+pages:
+  stage: report
+  image: eclipse-temurin:17-jre-jammy
+  needs:
+    - job: test:smoke
+      artifacts: true
+    - job: test:regression
+      artifacts: true
+  before_script:
+    # Устанавливаем Allure CLI
+    - apt-get update -qq && apt-get install -y -qq wget curl
+    - wget -qO- "https://github.com/allure-framework/allure2/releases/download/${ALLURE_VERSION}/allure-${ALLURE_VERSION}.tgz"
+        | tar -xzf - -C /opt/
+    - ln -s "/opt/allure-${ALLURE_VERSION}/bin/allure" /usr/local/bin/allure
+
+    # Объединяем результаты smoke и regression в одну папку
+    - mkdir -p allure-results/combined
+    - cp -r allure-results/smoke/. allure-results/combined/ 2>/dev/null || true
+    - cp -r allure-results/regression/. allure-results/combined/ 2>/dev/null || true
+
+    # Подгружаем историю прошлых прогонов из Pages.
+    # Это позволяет видеть тренд упавших/прошедших тестов в отчёте.
+    # При первом запуске история отсутствует — это нормально.
+    - mkdir -p allure-results/history
+    - |
+      if curl --silent --head --fail "${CI_PAGES_URL}/history/categories-trend.json" > /dev/null 2>&1; then
+        wget -q -r -nH --cut-dirs=1 --no-parent \
+          --accept="*.json" \
+          -P allure-results/history \
+          "${CI_PAGES_URL}/history/" \
+          && echo "История прошлых прогонов загружена" \
+          || echo "Не удалось загрузить историю"
+      else
+        echo "История прошлых прогонов не найдена — первый запуск"
+      fi
+    - mkdir -p allure-results/combined/history
+    - cp -r allure-results/history/. allure-results/combined/history/ 2>/dev/null || true
+
+  script:
+    # Генерируем HTML-отчёт в папку public/
+    # GitLab Pages публикует содержимое именно этой папки
+    - allure generate allure-results/combined -o public --clean
+
+  artifacts:
+    when: always
+    paths:
+      - public/
+    expire_in: 1 week

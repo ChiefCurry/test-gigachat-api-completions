@@ -1,0 +1,30 @@
+# Секреты — никогда не коммитить
+.env
+
+# Виртуальное окружение Python
+.venv/
+
+# Кэш pip
+.cache/
+
+# Результаты тестов и отчёты Allure
+allure-results/
+allure-report/
+
+# GitLab Pages output
+public/
+
+# Python bytecode
+__pycache__/
+*.pyc
+*.pyo
+
+# pytest cache
+.pytest_cache/
+
+# IDE
+.idea/
+.vscode/
+
+# macOS
+.DS_Store
